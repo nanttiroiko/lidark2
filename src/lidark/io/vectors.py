@@ -296,3 +296,58 @@ def merge_overlapping(detections: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     out = gpd.GeoDataFrame(pd.concat(merged, ignore_index=True), crs=detections.crs)
     ordered = [c for c in (*COLUMNS, "geometry") if c in out.columns]
     return out[ordered]
+
+
+def suppress_overlapping(
+    detections: gpd.GeoDataFrame,
+    iou_threshold: float = 0.5,
+    *,
+    class_aware: bool = True,
+) -> gpd.GeoDataFrame:
+    """Greedy non-maximum suppression over the Detection IR.
+
+    Detections are visited in descending score order; a detection is dropped
+    when an already-kept detection overlaps it with IoU >= ``iou_threshold``.
+    With ``class_aware=True`` (default) only same-class detections suppress
+    each other, otherwise any overlapping pair does. Unlike
+    :func:`merge_overlapping`, kept detections stay individual rows: this
+    removes duplicates of the same object (e.g. one object seen in
+    overlapping windows or tiles), not distinct touching instances.
+    Candidate pairs come from an STRtree, so only genuinely intersecting
+    geometries get an IoU computation.
+
+    Args:
+        detections: Detection IR frame.
+        iou_threshold: IoU at or above which the lower-scored detection is
+            suppressed; must lie in ``(0, 1]``.
+        class_aware: Suppress only within the same ``class_id``.
+
+    Returns:
+        The kept rows of ``detections``, highest score first.
+
+    Raises:
+        ValueError: If ``iou_threshold`` is outside ``(0, 1]``.
+    """
+    if not 0.0 < iou_threshold <= 1.0:
+        raise ValueError(f"iou_threshold must be in (0, 1], got {iou_threshold!r}")
+    if len(detections) == 0:
+        return detections.copy()
+    ordered = detections.sort_values("score", ascending=False, kind="stable").reset_index(drop=True)
+    geoms = ordered.geometry.to_numpy()
+    class_ids = ordered["class_id"].to_numpy()
+    tree = shapely.STRtree(geoms)
+    keep = np.zeros(len(ordered), dtype=bool)
+    for i in range(len(ordered)):
+        rivals = [
+            int(j)
+            for j in tree.query(geoms[i])
+            if keep[j] and (not class_aware or class_ids[j] == class_ids[i])
+        ]
+        if rivals:
+            rival_geoms = geoms[np.asarray(rivals)]
+            intersection = shapely.area(shapely.intersection(geoms[i], rival_geoms))
+            union = shapely.area(shapely.union(geoms[i], rival_geoms))
+            if np.any(intersection / union >= iou_threshold):
+                continue
+        keep[i] = True
+    return ordered[keep].reset_index(drop=True)

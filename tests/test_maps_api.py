@@ -59,7 +59,7 @@ def test_create_map_dtm_buffer_defaults_to_2m(
     assert calls["buffer"] == 2.0
 
 
-def test_create_map_tpi_radius_defaults_to_30m(
+def test_create_map_tpi_radius_defaults_to_8m(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls: dict[str, Any] = {}
@@ -72,7 +72,7 @@ def test_create_map_tpi_radius_defaults_to_30m(
 
     monkeypatch.setattr(tpi_module, "create_tpi", fake_create_tpi)
     create_map(tmp_path, "Naljanka", "TPI")
-    assert calls["radius"] == 30.0
+    assert calls["radius"] == 8.0
 
 
 def test_create_map_dispatches_tpi(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

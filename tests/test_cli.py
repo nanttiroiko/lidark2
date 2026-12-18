@@ -109,6 +109,27 @@ def test_parser_train_multiple_areas() -> None:
     assert args.area == ["a", "b"]
 
 
+def test_parser_train_areas_alias() -> None:
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "train",
+            "--project-folder",
+            "x",
+            "--areas",
+            "a",
+            "b",
+            "--name",
+            "n",
+            "--true-objects",
+            "t.shp",
+            "--raster-type",
+            "f1",
+        ]
+    )
+    assert args.area == ["a", "b"]
+
+
 def test_parser_predict_flags() -> None:
     parser = build_parser()
     args = parser.parse_args(

@@ -12,7 +12,11 @@ import rasterio
 from shapely.geometry import box
 from tests.conftest import AREA, ORIGIN_X, ORIGIN_Y, TILE_SHAPE, tile_transform, write_annotation
 
-from lidark.config import ModelConfig
+from lidark.config import (
+    TASK_INSTANCE_DETECTION,
+    TASK_INSTANCE_SEGMENTATION,
+    ModelConfig,
+)
 from lidark.io.detections import COLUMNS, validate_detections
 from lidark.predict import predict
 from lidark.train import train
@@ -238,6 +242,10 @@ def test_predict_rejects_bad_arguments(layout_module, model_timestamp: str) -> N
         predict(layout_module, [AREA], model_timestamp, pred_type="test")
     with pytest.raises(FileNotFoundError, match="not found"):
         predict(layout_module, [AREA], "19990101-000000")
+    with pytest.raises(ValueError, match="nms_iou"):
+        predict(layout_module, [AREA], model_timestamp, nms_iou=0.0)
+    with pytest.raises(ValueError, match="nms_iou"):
+        predict(layout_module, [AREA], model_timestamp, nms_iou=1.5)
 
 
 def test_predict_instance_backend_takes_sparse_path(layout_module, monkeypatch) -> None:
@@ -368,6 +376,177 @@ def test_predict_detection_backend_takes_sparse_path(layout_module, monkeypatch)
     assert merged_path.exists()
     minx, miny, maxx, maxy = ir.total_bounds
     assert minx >= ORIGIN_X and maxy <= ORIGIN_Y
+
+
+@pytest.mark.parametrize("task", [TASK_INSTANCE_SEGMENTATION, TASK_INSTANCE_DETECTION])
+def test_predict_sparse_path_keeps_overlapping_detections(layout_module, monkeypatch, task) -> None:
+    """With ``nms_iou=None`` the sparse path performs no duplicate suppression:
+    instance/detection backends bypass the area-level overlap dissolve and
+    overlapping instances/boxes stay individual rows in the merged IR."""
+
+    import importlib
+
+    from lidark.config import save_model_config
+
+    predict_module = importlib.import_module("lidark.predict")
+
+    model_id = f"stub_overlap_{task}"
+    model_dir = layout_module.model_dir(model_id)
+    model_dir.mkdir(parents=True)
+    save_model_config(
+        ModelConfig(
+            backend=f"stub_{task}",
+            feature_list=tuple(FEATURES),
+            img_size=(16, 16),
+            pred_stride=8,
+            pred_batch_size=8,
+        ),
+        model_dir / "model_config.json",
+    )
+
+    emitted = 0
+
+    class _StubOverlapBackend:
+        def load(self, model_dir):  # noqa: ARG002
+            return None
+
+        def predict_instances(self, tiles):  # noqa: ARG002
+            nonlocal emitted
+            out = []
+            for window in np.asarray(tiles):
+                emitted += 2
+                a = np.zeros(window.shape[:2], dtype=np.uint8)
+                a[2:6, 2:6] = 1
+                b = np.zeros(window.shape[:2], dtype=np.uint8)
+                b[4:8, 4:8] = 1  # overlaps a with positive area
+                out.append(
+                    [
+                        {"mask": a, "score": 0.9, "class_id": 1},
+                        {"mask": b, "score": 0.8, "class_id": 1},
+                    ]
+                )
+            return out
+
+    _StubOverlapBackend.task = task
+    monkeypatch.setattr(predict_module, "create_backend", lambda name: _StubOverlapBackend())
+    result = predict(layout_module, [AREA], model_id, threshold=0.5, nms_iou=None)
+    ir = result[AREA]
+    validate_detections(ir)
+
+    # Every emitted detection survives as its own row - no dissolve, no NMS.
+    assert len(ir) == emitted
+    # The test is meaningful: same-class rows with positive-area overlap exist
+    # (merge_overlapping would have collapsed each such pair into one row).
+    geoms = ir.geometry.to_numpy()
+    assert any(
+        geoms[i].intersection(geoms[j]).area > 0
+        for i in range(len(geoms))
+        for j in range(i + 1, len(geoms))
+    )
+
+
+def _stub_sparse_model(layout_module, model_id: str, task: str) -> None:
+    """Register a stub instance/detection model config on disk."""
+    from lidark.config import save_model_config
+
+    model_dir = layout_module.model_dir(model_id)
+    model_dir.mkdir(parents=True, exist_ok=True)
+    save_model_config(
+        ModelConfig(
+            backend=f"stub_{task}",
+            feature_list=tuple(FEATURES),
+            img_size=(16, 16),
+            pred_stride=8,
+            pred_batch_size=8,
+        ),
+        model_dir / "model_config.json",
+    )
+
+
+@pytest.mark.parametrize("task", [TASK_INSTANCE_SEGMENTATION, TASK_INSTANCE_DETECTION])
+def test_predict_sparse_path_nms_suppresses_duplicates(layout_module, monkeypatch, task) -> None:
+    """Default NMS drops the lower-scored duplicate of one object emitted in
+    the same window; ``nms_iou=None`` keeps every instance row."""
+
+    import importlib
+
+    predict_module = importlib.import_module("lidark.predict")
+    model_id = f"stub_nms_{task}"
+    _stub_sparse_model(layout_module, model_id, task)
+
+    class _StubDuplicateBackend:
+        def load(self, model_dir):  # noqa: ARG002
+            return None
+
+        def predict_instances(self, tiles):
+            out = []
+            for window in np.asarray(tiles):
+                mask = np.zeros(window.shape[:2], dtype=np.uint8)
+                mask[2:6, 2:6] = 1
+                # The same object twice per window: identical geometry.
+                out.append(
+                    [
+                        {"mask": mask, "score": 0.9, "class_id": 1},
+                        {"mask": mask.copy(), "score": 0.8, "class_id": 1},
+                    ]
+                )
+            return out
+
+    _StubDuplicateBackend.task = task
+    monkeypatch.setattr(predict_module, "create_backend", lambda name: _StubDuplicateBackend())
+
+    ir = predict(layout_module, [AREA], model_id, threshold=0.5)[AREA]
+    validate_detections(ir)
+    assert len(ir) > 0
+    assert set(ir["score"]) == {0.9}  # only the highest-scored duplicate survives
+
+    _clear_rasters(layout_module, model_id)
+    ir_off = predict(layout_module, [AREA], model_id, threshold=0.5, nms_iou=None)[AREA]
+    assert len(ir_off) == 2 * len(ir)
+    assert set(ir_off["score"]) == {0.9, 0.8}
+
+
+@pytest.mark.parametrize("task", [TASK_INSTANCE_SEGMENTATION, TASK_INSTANCE_DETECTION])
+def test_predict_sparse_path_nms_class_aware_option(layout_module, monkeypatch, task) -> None:
+    """NMS is class-aware by default (different classes never suppress each
+    other); ``nms_class_aware=False`` suppresses across classes."""
+
+    import importlib
+
+    predict_module = importlib.import_module("lidark.predict")
+    model_id = f"stub_nms_class_{task}"
+    _stub_sparse_model(layout_module, model_id, task)
+
+    class _StubTwoClassBackend:
+        def load(self, model_dir):  # noqa: ARG002
+            return None
+
+        def predict_instances(self, tiles):
+            out = []
+            for window in np.asarray(tiles):
+                mask = np.zeros(window.shape[:2], dtype=np.uint8)
+                mask[2:6, 2:6] = 1
+                # Identical geometry, different classes.
+                out.append(
+                    [
+                        {"mask": mask, "score": 0.9, "class_id": 1},
+                        {"mask": mask.copy(), "score": 0.8, "class_id": 2},
+                    ]
+                )
+            return out
+
+    _StubTwoClassBackend.task = task
+    monkeypatch.setattr(predict_module, "create_backend", lambda name: _StubTwoClassBackend())
+
+    default = predict(layout_module, [AREA], model_id, threshold=0.5)[AREA]
+    validate_detections(default)
+    assert set(default["class_id"]) == {1, 2}  # class-aware: both survive
+
+    _clear_rasters(layout_module, model_id)
+    across = predict(layout_module, [AREA], model_id, threshold=0.5, nms_class_aware=False)[AREA]
+    validate_detections(across)
+    assert set(across["class_id"]) == {1}  # non-class-aware: only the top score survives
+    assert len(across) * 2 == len(default)
 
 
 def test_predict_skips_existing_rasters(
