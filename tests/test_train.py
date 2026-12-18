@@ -78,6 +78,10 @@ def test_train_writes_checkpoint_log_and_metadata(
     assert (model_dir / "model.pt").exists()
     assert (model_dir / "model_config.json").exists()
 
+    # The dataset created in the same run uses the same user-supplied name
+    # + timestamp: it lives under DeepLearning/samples/<same id>/.
+    assert (layout.samples_dir / mid / "dataset_meta.json").exists()
+
     # model_config.json round-trips.
     loaded = load_model_config(model_dir / "model_config.json")
     assert loaded.feature_list == tuple(FEATURES)
@@ -88,6 +92,7 @@ def test_train_writes_checkpoint_log_and_metadata(
     log = json.loads((layout.model_dir(mid) / "training_log.json").read_text(encoding="utf-8"))
     keys = set(log)
     assert log["log_id"] == mid
+    assert log["data_id"] == mid
     for original_key in (
         "log_id",
         "data_id",

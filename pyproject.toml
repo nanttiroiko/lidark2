@@ -20,14 +20,14 @@ dependencies = [
     "pyogrio>=0.8",
     "tqdm>=4.66",
     "torch>=2.2",
+    # detection and instance-segmentation backends (fasterrcnn, maskrcnn);
+    # imported lazily, so installing it never loads it into the process.
+    "torchvision>=0.17",
     "pdal>=2.6",
     "gdal-utils>=3.8",
 ]
 
 [project.optional-dependencies]
-# torchvision: detection and instance-segmentation backends (fasterrcnn,
-# maskrcnn); torch itself is a core dependency (U-Net, GPU-accelerated TPI).
-torch = ["torchvision>=0.17"]
 # dev tooling
 dev = [
     "pytest>=8",

@@ -17,9 +17,11 @@ converted straight into the Detection IR (masks polygonized in window
 coordinates; Faster R-CNN's boxes arrive as box-footprint masks and
 polygonize into the box rectangles), and the per-tile raster output becomes
 the class-id footprint of the predicted instances. For these backends the
-area-level ``merge_overlapping`` dissolve is skipped: every instance/box
-stays an individual row, so overlapping detections (e.g. the same object
-seen in overlapping windows) are not merged.
+area-level ``merge_overlapping`` dissolve is skipped (every instance/box
+stays an individual row, so distinct touching instances are not fused);
+instead, duplicates of the same object seen in overlapping windows/tiles
+are removed by greedy NMS (``suppress_overlapping``, class-aware by
+default, ``nms_iou=None`` disables).
 """
 
 from __future__ import annotations
@@ -57,6 +59,7 @@ from lidark.io.vectors import (
     polygon_scores,
     polygonize_mask,
     read_polygon_union,
+    suppress_overlapping,
 )
 from lidark.io.vrt import open_vrt
 from lidark.logging import get_logger
@@ -85,6 +88,8 @@ def predict(
     pred_batch_size: int | None = None,
     pred_stride: int | None = None,
     overlap: OverlapStrategy = "independent",
+    nms_iou: float | None = 0.5,
+    nms_class_aware: bool = True,
 ) -> dict[str, gpd.GeoDataFrame]:
     """Predict detections for one or more project areas with a trained model.
 
@@ -117,6 +122,15 @@ def predict(
         pred_stride: Window stride (default from the model config, 128 - the
             original ``window / 4``).
         overlap: ``polygon_scores`` overlap strategy (7.1).
+        nms_iou: IoU threshold for greedy NMS duplicate suppression on the
+            sparse (instance/detection) path, applied per area across all
+            tiles: a lower-scored detection overlapping an already-kept one
+            with IoU >= ``nms_iou`` is dropped (default 0.5). ``None``
+            disables suppression (every instance/box stays a row).
+            Ignored by dense (segmentation) backends, which dissolve overlaps
+            via ``merge_overlapping`` instead.
+        nms_class_aware: When true (default), NMS only suppresses within the
+            same class; when false, any overlapping pair suppresses.
 
     Returns:
         ``{area: merged Detection IR}`` per area.
@@ -146,6 +160,8 @@ def predict(
     # Validate per-class thresholds up front: a missing class would
     # otherwise surface as a logged per-tile failure, not a clear error.
     _thresholds_per_class(threshold, config.num_classes)
+    if nms_iou is not None and not 0.0 < nms_iou <= 1.0:
+        raise ValueError(f"nms_iou must be in (0, 1] or None, got {nms_iou!r}")
 
     backend = create_backend(config.backend)
     backend.load(model_dir)
@@ -171,6 +187,8 @@ def predict(
             threshold,
             overlap,
             write_tile_shape_files,
+            nms_iou,
+            nms_class_aware,
         )
     return results
 
@@ -190,6 +208,8 @@ def _predict_area(
     threshold: ClassSpec,
     overlap: OverlapStrategy,
     write_tile_shapes: bool,
+    nms_iou: float | None,
+    nms_class_aware: bool,
 ) -> gpd.GeoDataFrame:
     """Predict one area; returns the merged Detection IR."""
     reference_dir = layout.lidar_area(area) / features[0]
@@ -242,10 +262,15 @@ def _predict_area(
     if detections:
         combined = gpd.GeoDataFrame(pd.concat(detections, ignore_index=True))
         if backend.task in (TASK_INSTANCE_SEGMENTATION, TASK_INSTANCE_DETECTION):
-            # Sparse path: one row per instance/box - overlapping detections
-            # stay individual; only the dense path dissolves same-class
-            # overlaps.
-            merged = combined
+            # Sparse path: one row per instance/box - the overlap dissolve
+            # stays skipped so distinct touching instances are not fused;
+            # greedy NMS instead drops duplicates of the same object seen
+            # in overlapping windows/tiles (nms_iou=None keeps them all).
+            merged = (
+                combined
+                if nms_iou is None
+                else suppress_overlapping(combined, nms_iou, class_aware=nms_class_aware)
+            )
         else:
             merged = merge_overlapping(combined)
     else:
@@ -369,8 +394,9 @@ def _predict_tile_instances(
     (window transform = tile transform shifted to the window origin), so
     the geometries land in the tile's CRS directly. The per-tile raster
     output is the class-id footprint of the predicted instances. The
-    area-level merge skips the overlap dissolve for this path, so
-    sliding-window duplicates of one object stay individual rows.
+    area-level merge skips the overlap dissolve for this path (instances
+    stay individual rows); sliding-window duplicates of one object are
+    removed there by NMS unless ``nms_iou=None``.
     """
     height, width = stack.shape[0], stack.shape[1]
     crs_obj: CRS | str | None = crs if crs is not None else layout.epsg

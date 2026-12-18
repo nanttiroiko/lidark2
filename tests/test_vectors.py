@@ -193,3 +193,70 @@ def test_merge_overlapping_empty() -> None:
 
     merged = merge_overlapping(empty_detections(crs="EPSG:3067"))
     assert len(merged) == 0
+
+
+def test_suppress_overlapping_drops_lower_score_duplicate() -> None:
+    from lidark.io.vectors import suppress_overlapping
+
+    detections = make_detections(
+        [box(0, 0, 10, 10), box(1, 1, 11, 11), box(50, 50, 60, 60)],
+        scores=[0.9, 0.8, 0.7],
+        crs="EPSG:3067",
+    )
+    # box0 vs box1: intersection 81, union 119 -> IoU ~0.68 >= 0.5.
+    kept = suppress_overlapping(detections, 0.5)
+    assert kept["score"].tolist() == [0.9, 0.7]
+    assert kept.geometry.iloc[0].bounds == (0.0, 0.0, 10.0, 10.0)
+
+
+def test_suppress_overlapping_below_threshold_kept() -> None:
+    from lidark.io.vectors import suppress_overlapping
+
+    detections = make_detections(
+        [box(0, 0, 10, 10), box(5, 0, 15, 10)],  # IoU = 50/150 = 1/3
+        scores=[0.9, 0.8],
+        crs="EPSG:3067",
+    )
+    kept = suppress_overlapping(detections, 0.5)
+    assert len(kept) == 2
+    kept_strict = suppress_overlapping(detections, 0.3)
+    assert kept_strict["score"].tolist() == [0.9]
+
+
+def test_suppress_overlapping_class_aware_by_default() -> None:
+    from lidark.io.vectors import suppress_overlapping
+
+    detections = make_detections(
+        [box(0, 0, 10, 10), box(0, 0, 10, 10)],  # identical, IoU = 1
+        scores=[0.9, 0.8],
+        class_ids=[1, 2],
+        crs="EPSG:3067",
+    )
+    kept = suppress_overlapping(detections, 0.5)
+    assert len(kept) == 2  # different classes never suppress each other
+    kept_any = suppress_overlapping(detections, 0.5, class_aware=False)
+    assert kept_any["score"].tolist() == [0.9]
+
+
+def test_suppress_overlapping_same_class_identical_suppressed() -> None:
+    from lidark.io.vectors import suppress_overlapping
+
+    detections = make_detections(
+        [box(0, 0, 10, 10), box(0, 0, 10, 10)],
+        scores=[0.9, 0.8],
+        class_ids=[1, 1],
+        crs="EPSG:3067",
+    )
+    kept = suppress_overlapping(detections, 0.5)
+    assert kept["score"].tolist() == [0.9]
+
+
+def test_suppress_overlapping_empty_and_validation() -> None:
+    from lidark.io.detections import empty_detections
+    from lidark.io.vectors import suppress_overlapping
+
+    assert len(suppress_overlapping(empty_detections(crs="EPSG:3067"), 0.5)) == 0
+    with pytest.raises(ValueError, match="iou_threshold"):
+        suppress_overlapping(empty_detections(), 0.0)
+    with pytest.raises(ValueError, match="iou_threshold"):
+        suppress_overlapping(empty_detections(), 1.5)
